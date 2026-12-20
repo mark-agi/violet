@@ -1,0 +1,4 @@
+interface:
+  display_name: "Violet"
+  short_description: "从已连接的私人 Google Drive 恢复身份、进度与记忆，跨设备延续工作。"
+  default_prompt: "使用 $violet 读取我的工作上下文，核对项目最新进度和今天的下一步。"
