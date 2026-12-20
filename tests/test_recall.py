@@ -1,5 +1,7 @@
 import datetime
+import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -25,14 +27,17 @@ class TestSearch(unittest.TestCase):
         (self.root / 'AGENTS.md').write_text('example')
         (self.root / 'MEMORY.md').write_text('Launch\nPROJECT 示例\n', encoding='utf-8')
 
-    def receipt(self, alias='desk', age=0, **fields):
+    def receipt(self, alias='desk', age=0, shard=False, **fields):
         day = (self.today - datetime.timedelta(days=age)).isoformat()
         path = self.root / '设备' / alias / '每日记忆' / (day + '.json')
         path.parent.mkdir(parents=True, exist_ok=True)
         data = dict(schema=1, vault_id=self.vid, device=alias, date=day, scope='local',
                     reviewed=True, facts=['白兔计划'], habits=[])
         data.update(fields)
-        path.write_text(json.dumps(data))
+        raw = json.dumps(data, ensure_ascii=False, indent=2).encode() + b'\n'
+        if shard:
+            path = path.with_name(day + '-' + hashlib.sha256(raw).hexdigest()[:12] + '.json')
+        path.write_bytes(raw)
         return path
 
     def test_lookup(self):
@@ -69,6 +74,100 @@ class TestSearch(unittest.TestCase):
         self.receipt('new', age=-1, facts=['白兔未来'])
         self.assertEqual([r['text'] for r in search(self.root, self.vid, '白兔')],
                          ['白兔完工', '白兔初稿'])
+
+    def test_handoff_under_index_pressure(self):
+        (self.root / 'PROJECTS.md').write_text(
+            '\n'.join('项目待复核' + str(i) for i in range(10)), encoding='utf-8')
+        self.receipt(age=1, facts=['项目昨天试印'])
+        self.receipt(facts=['项目今天交付'], habits=['排版采用双栏'])
+        hits = search(self.root, self.vid, 'Violet，换电脑后接上项目，排版怎么记')
+        self.assertEqual([r['text'] for r in hits[:3]],
+                         ['项目今天交付', '排版采用双栏', '项目昨天试印'])
+        self.assertEqual(len(hits), 5)
+        self.assertEqual(search(self.root, self.vid, '项目')[0]['text'], '项目今天交付')
+
+    def test_topics_and_durable_preferences(self):
+        (self.root / 'PROJECTS.md').write_text(
+            '\n'.join('样例项目进度' + str(i) for i in range(10)), encoding='utf-8')
+        (self.root / 'MEMORY.md').write_text('长期习惯：插图用双色。\n', encoding='utf-8')
+        self.receipt(age=7, shard=True, facts=[], habits=['旧样例不用双色'])
+        self.receipt(facts=['样例项目进度已核验'])
+        hits = search(self.root, self.vid, '样例项目进度，偏好')
+        self.assertEqual(hits[0]['text'], '样例项目进度已核验')
+        self.assertEqual(len(hits), 5)
+        self.assertIn('长期习惯：插图用双色。', [row['text'] for row in hits])
+        self.assertEqual([r['source'] for r in search(self.root, self.vid, '双色')], ['MEMORY.md'])
+
+    def test_cumulative_shards_and_legacy_merge(self):
+        initial = ['样例初稿'] + ['样例批次' + str(i) for i in range(6)]
+        old = self.receipt(shard=True, facts=initial, habits=['样例用蓝色'])
+        latest = self.receipt(shard=True, facts=initial + ['样例定稿'], habits=['样例用蓝色'])
+        legacy = self.receipt(facts=initial, habits=['样例用蓝色'])
+        for file, stamp in ((legacy, 12), (old, 11), (latest, 10)):
+            # Copies may arrive out of order on the new host.
+            os.utime(file, (stamp, stamp))
+        hits = search(self.root, self.vid, '样例')
+        self.assertEqual(hits[0]['text'], '样例定稿')
+        self.assertEqual(hits[0]['item'], len(initial) + 1)
+        self.assertTrue(hits[0]['source'].endswith(latest.name))
+        self.assertEqual(len(search(self.root, self.vid, '蓝色')), 1)
+        self.assertEqual(len(search(self.root, self.vid, '初稿')), 1)
+        self.receipt(shard=True, facts=initial + ['样例定稿'], habits=['样例用蓝色', '样例用双色'])
+        self.assertEqual(search(self.root, self.vid, '样例')[0]['text'], '样例用双色')
+
+    def test_overlapping_independent_shards(self):
+        old = self.receipt(shard=True, facts=['样例共同', '样例纸张'])
+        new = self.receipt(shard=True, facts=['样例共同', '样例颜料'])
+        os.utime(old, (10, 10))
+        os.utime(new, (11, 11))
+        hits = search(self.root, self.vid, '样例')
+        self.assertEqual([row['text'] for row in hits], ['样例颜料', '样例共同', '样例纸张'])
+        self.assertTrue(hits[1]['source'].endswith(new.name))
+
+    def test_preferences_index(self):
+        path = self.root / 'PREFERENCES.md'
+        path.write_text('排版采用双栏。\n', encoding='utf-8')
+        for query in ('排版', '偏好', 'preferences'):
+            self.assertEqual(search(self.root, self.vid, query),
+                             [{'source': path.name, 'line': 1, 'text': '排版采用双栏。'}])
+        self.assertEqual(search(self.root, self.vid, '白兔'), [])
+        path.write_bytes(b'a' * 262145)
+        with self.assertRaises(ValueError):
+            search(self.root, self.vid, '排版')
+
+    def test_digest_uses_original_bytes(self):
+        file = self.receipt(shard=True)
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()[:12]
+        self.assertEqual(daily.read(file, digest=digest), daily.read(file))
+        file.write_bytes(file.read_bytes().rstrip())
+        with self.assertRaises(ValueError):
+            daily.read(file, digest=digest)
+        self.assertEqual(search(self.root, self.vid, '白兔'), [])
+
+    def test_shard_validation(self):
+        bad = self.receipt(shard=True, facts=['样例初版'])
+        bad.write_bytes(bad.read_bytes().replace('初版'.encode(), '终版'.encode()))
+        self.receipt(shard=True, reviewed=False, facts=['样例未审阅'])
+        self.receipt(shard=True, vault_id=str(uuid.uuid4()), facts=['样例其他库'])
+        self.receipt(shard=True, device='other', facts=['样例其他设备'])
+        self.receipt(shard=True, age=-1, facts=['样例未来'])
+        raw = self.receipt(shard=True, age=8, facts=['样例过期']).read_bytes()
+        folder = bad.parent
+        for suffix in ('a' * 11, 'a' * 13, 'g' * 12, 'other'):
+            (folder / (self.today.isoformat() + '-' + suffix + '.json')).write_bytes(raw)
+        with mock.patch.object(recall, 'read', wraps=daily.read) as read:
+            self.assertEqual(search(self.root, self.vid, '样例'), [])
+            self.assertEqual(read.call_count, 4)
+
+    def test_many_same_day_shards_have_a_read_limit(self):
+        for i in range(12):
+            file = self.receipt(shard=True, facts=['样例版本' + str(i)])
+            os.utime(file, (i + 1, i + 1))
+        with mock.patch.object(recall, 'MAX_RECEIPTS', 6), \
+                mock.patch.object(recall, 'read', wraps=daily.read) as read:
+            hits = search(self.root, self.vid, '样例')
+            self.assertEqual([r['text'] for r in hits], ['样例版本' + str(i) for i in range(11, 6, -1)])
+            self.assertEqual(read.call_count, 6)
 
     def test_reject_wrong_metadata_and_unreviewed_content(self):
         for fields in (dict(vault_id=str(uuid.uuid4())), dict(device='other'),

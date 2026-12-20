@@ -50,11 +50,13 @@ def checked(path, directory=False, optional=False):
     return True
 
 
-def read(path):
+def read(path, *, digest=None):
     checked(path)
     with path.open('rb') as f:
         data = f.read(32769)
     check(len(data) <= 32768, 'Oversized input')
+    if digest is not None:
+        check(hashlib.sha256(data).hexdigest()[:12] == digest, 'Receipt digest mismatch')
     def unique(pairs):
         check(len(pairs) == len(dict(pairs)), 'Ambiguous duplicate key')
         return dict(pairs)
