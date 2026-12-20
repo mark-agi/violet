@@ -134,6 +134,11 @@ def search(root, vid, query):
             value = unicodedata.normalize('NFKC', row['text']).casefold()
             topics = {term for term in terms if term in value}
             score = len(topics) + 2 * len(keys & topics)
+            if score and row['source'] == 'PROJECTS.md':
+                heading = re.match(r'^\s*(?:[-*+]\s*)?\[([^\]]{2,120})\]\(', value)
+                if heading and heading[1].strip() and heading[1].strip() in query:
+                    # Keep one directly named project link alongside recent updates.
+                    topics.add(('project', heading[1]))
             if wants_habits and preference_row(row, value):
                 topics.add(None)
                 score += 1

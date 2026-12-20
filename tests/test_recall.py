@@ -67,6 +67,16 @@ class TestSearch(unittest.TestCase):
         self.assertEqual({r['text'] for r in hits}, {'白兔项目已验收。', '交接时写明版本号。'})
         self.assertEqual(search(self.root, self.vid, '帮我接上ＰＲＯＪＥＣＴ进度')[0]['line'], 2)
 
+    def test_named_project_entry_survives_competing_receipts(self):
+        self.receipt(facts=['Amber Field log ' + str(i) for i in range(8)])
+        (self.root / 'PROJECTS.md').write_text(
+            'Notes on Amber Field\n- [Amber Field](project) Project record\n',
+            encoding='utf-8')
+        hits = search(self.root, self.vid, '请接手 AMBER Field')
+        self.assertEqual(len(hits), 5)
+        self.assertEqual(hits[0]['text'], 'Amber Field log 7')
+        self.assertIn('- [Amber Field](project) Project record', [r['text'] for r in hits])
+
     def test_window_and_multiple_devices(self):
         self.receipt('old', age=7, facts=['白兔过期'])
         self.receipt('old', age=6, facts=['白兔初稿'])
